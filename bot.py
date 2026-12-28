@@ -30,7 +30,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 API_BASE = os.environ.get("PREDICTED_API_URL", "https://api.predicted.gg").rstrip("/")
-PRICE_BASE = "https://api.hyperliquid.xyz/info"
+# Signal prices come from Coinbase spot candles and funding from OKX swaps:
+# both answer promptly from this machine, while the Hyperliquid public API
+# times out. They only inform the signal; every order is still a predicted.gg
+# crypto perpetual, so asset-class purity is untouched.
+CANDLE_BASE = "https://api.exchange.coinbase.com/products"
+FUNDING_BASE = "https://www.okx.com/api/v5/public/funding-rate"
 # predicted.gg sits behind a CDN that refuses the default Python user agent.
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -155,41 +160,38 @@ class Venue:
 
 
 def fetch_candles(coin, hours=96):
-    now_ms = int(time.time() * 1000)
-    payload = {
-        "type": "candleSnapshot",
-        "req": {
-            "coin": coin,
-            "interval": "1h",
-            "startTime": now_ms - hours * 3600 * 1000,
-            "endTime": now_ms,
-        },
-    }
-    rows = http_json(PRICE_BASE, payload=payload, timeout=15)
+    """Hourly closes, oldest first, from Coinbase spot as the signal proxy.
+
+    Rows arrive newest first as [time, low, high, open, close, volume].
+    Only the most recent `hours` closes are kept.
+    """
+    url = f"{CANDLE_BASE}/{coin}-USD/candles?granularity=3600"
+    rows = http_json(url, timeout=15)
     closes = []
     for row in rows or []:
         try:
-            close = float(row["c"])
-        except (KeyError, TypeError, ValueError):
+            close = float(row[4])
+        except (IndexError, TypeError, ValueError):
             continue
         if math.isfinite(close) and close > 0:
             closes.append(close)
-    return closes
+    closes.reverse()
+    return closes[-hours:]
 
 
 def fetch_funding():
-    """Hourly funding per coin; positive funding means longs pay shorts."""
-    doc = http_json(PRICE_BASE, payload={"type": "metaAndAssetCtxs"}, timeout=15)
+    """Hourly-equivalent funding per coin; positive means longs pay shorts.
+
+    OKX quotes its swap funding per eight hours, so the rate is divided by
+    eight to sit on the same hourly scale the tilt was tuned for.
+    """
     funding = {}
-    try:
-        universe = doc[0]["universe"]
-        contexts = doc[1]
-        for meta, ctx in zip(universe, contexts):
-            name = meta.get("name")
-            if name in COINS:
-                funding[name] = float(ctx.get("funding") or 0.0)
-    except (IndexError, KeyError, TypeError, ValueError):
-        return {}
+    for coin in COINS:
+        url = f"{FUNDING_BASE}?instId={coin}-USDT-SWAP"
+        doc = http_json(url, timeout=15)
+        rows = doc.get("data") or []
+        if rows:
+            funding[coin] = float(rows[0].get("fundingRate") or 0.0) / 8.0
     return funding
 
 
